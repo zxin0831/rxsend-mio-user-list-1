@@ -1,0 +1,157 @@
+name: Sync Signed Roster from Gitee
+
+on:
+  schedule:
+    # GitHub 云端每 10 分钟自动检查一次 Gitee 最新签名名单（群管无需开梯子、无需配 GitHub 令牌）
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    # 支持在 GitHub 网页 Actions 页点 "Run workflow" 立即手动触发测试
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-gitee-roster
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout mirror repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Gitee signed list and verify revision
+        id: check
+        shell: python
+        run: |
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.request
+
+          UA = (
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+          )
+          API_URL = "https://gitee.com/api/v5/repos/blurosy-and-miku/rxsend-mio-user-list/contents/list"
+          RAW_URL = f"https://gitee.com/blurosy-and-miku/rxsend-mio-user-list/raw/master/list?_={int(time.time())}"
+
+          REV_RE = re.compile(r"^#\s*powa-sig-v1\b.*?\brev\s*=\s*(\d+)\b", re.MULTILINE)
+          SIG_RE = re.compile(r"^#\s*powa-sig\s*=\s*[A-Za-z0-9+/=]+", re.MULTILINE)
+          ALLOW_RE = re.compile(r"^\s*[\[\u3010]\s*(?:允许|白名单|allow)\s*[\]\u3011]", re.IGNORECASE | re.MULTILINE)
+
+          def extract_valid_rev(raw_bytes):
+              try:
+                  text = raw_bytes.decode("utf-8-sig")
+              except UnicodeDecodeError:
+                  return None
+              if text.lstrip().startswith("<"):
+                  return None
+              m = REV_RE.search(text)
+              if not m or not SIG_RE.search(text) or not ALLOW_RE.search(text):
+                  return None
+              rev = int(m.group(1))
+              return rev if rev >= 1 else None
+
+          def http_get(url, accept):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": UA,
+                      "Accept": accept,
+                      "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                      "Cache-Control": "no-cache, max-age=0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"HTTP {resp.status}")
+                  return resp.read()
+
+          fetched_bytes = None
+          fetched_rev = None
+          source_used = ""
+
+          # 1) 优先走 Gitee V5 Contents API（0 缓存延迟、海外云端访问更稳）
+          try:
+              api_raw = http_get(API_URL, "application/json, text/plain, */*")
+              obj = json.loads(api_raw.decode("utf-8"))
+              b64 = (obj.get("content") or "").strip()
+              if b64:
+                  candidate = base64.b64decode(b64)
+                  rev = extract_valid_rev(candidate)
+                  if rev is not None:
+                      fetched_bytes = candidate
+                      fetched_rev = rev
+                      source_used = "gitee-api"
+          except Exception as ex:
+              print(f"[WARN] Gitee Contents API fetch skipped: {ex}")
+
+          # 2) 回退走 Gitee Raw 直链
+          if fetched_bytes is None:
+              try:
+                  raw_candidate = http_get(RAW_URL, "text/plain, */*")
+                  rev = extract_valid_rev(raw_candidate)
+                  if rev is not None:
+                      fetched_bytes = raw_candidate
+                      fetched_rev = rev
+                      source_used = "gitee-raw"
+              except Exception as ex:
+                  print(f"[WARN] Gitee Raw fetch failed: {ex}")
+
+          if fetched_bytes is None or fetched_rev is None:
+              print("[ERROR] Could not obtain a valid RSA-signed PoWa list from Gitee.")
+              sys.exit(1)
+
+          local_rev = 0
+          local_bytes = None
+          if os.path.exists("list"):
+              with open("list", "rb") as f:
+                  local_bytes = f.read()
+              parsed_local = extract_valid_rev(local_bytes)
+              if parsed_local is not None:
+                  local_rev = parsed_local
+
+          print(f"Source={source_used}, remote_rev={fetched_rev}, local_rev={local_rev}")
+
+          out_file = os.environ["GITHUB_OUTPUT"]
+          if fetched_rev < local_rev:
+              print(f"[SKIP] Remote rev ({fetched_rev}) < local rev ({local_rev}); refusing rollback.")
+              with open(out_file, "a", encoding="utf-8") as out:
+                  out.write("changed=false\n")
+              sys.exit(0)
+
+          if local_bytes == fetched_bytes:
+              print(f"[OK] Mirror already up to date at rev={fetched_rev}.")
+              with open(out_file, "a", encoding="utf-8") as out:
+                  out.write("changed=false\n")
+              sys.exit(0)
+
+          with open("list", "wb") as f:
+              f.write(fetched_bytes)
+
+          with open(out_file, "a", encoding="utf-8") as out:
+              out.write("changed=true\n")
+              out.write(f"rev={fetched_rev}\n")
+              out.write(f"source={source_used}\n")
+
+      - name: Commit, push and purge jsDelivr cache
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add list
+          if git diff --cached --quiet; then
+            echo "No staged diff."
+            exit 0
+          fi
+          git commit -m "Sync signed roster rev=${{ steps.check.outputs.rev }} (${{ steps.check.outputs.source }})"
+          git pull --rebase origin HEAD || true
+          git push
+          curl -fsSL --max-time 10 "https://purge.jsdelivr.net/gh/zxin0831/rxsend-mio-user-list-1/list" || true
